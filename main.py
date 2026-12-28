@@ -1,46 +1,124 @@
-#!/usr/bin/env python3
-"""Deterministic hourly paper-trading bot (bars-replay/v1). Paper only.
-Trend+momentum rotation across the universe with stop/trailing exits.
-Params: fast=7 slow=21 mom=10 stop=0.06 trail=0.045 alloc=0.35."""
-import os, sys
+"""Hourly SOL/USDC paper-trading entry.
+
+Each bar the bot refreshes its close history, ranks symbols whose short
+average sits above the long average with positive lookback momentum,
+exits anything that is no longer the leader (or that tripped the loss /
+trailing exits), and otherwise tops the leader up toward a fixed share
+of equity. All fills are simulated by the vendored replay shim.
+"""
+
+import os
+import sys
+from collections import defaultdict
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
-FAST, SLOW, MOM = 7, 21, 10
-STOP, TRAIL, ALLOC = 0.06, 0.045, 0.35
-hist = {}; peak = {}; entry = {}
-def ema(vals, span):
-    k = 2.0 / (span + 1); e = vals[0]
-    for v in vals[1:]: e = v * k + e * (1 - k)
-    return e
+
+SHORT_WINDOW = 7
+LONG_WINDOW = 21
+LOOKBACK = 10
+LOSS_LIMIT = 0.06
+TRAIL_LIMIT = 0.045
+POSITION_SHARE = 0.35
+ENTRY_BPS = 240
+EXIT_BPS = 400
+MAX_IMPACT_BPS = 120
+
+history_by_symbol = defaultdict(list)
+best_close_held = {}
+
+
+def mean_of_tail(series, window):
+    tail = series[-window:]
+    return sum(tail) / len(tail)
+
+
+def assess(symbol):
+    """Return a ranking score when the symbol is in an uptrend, else None."""
+    series = history_by_symbol.get(symbol, [])
+    if len(series) < LONG_WINDOW or len(series) <= LOOKBACK:
+        return None
+    close = series[-1]
+    short_avg = mean_of_tail(series, SHORT_WINDOW)
+    long_avg = mean_of_tail(series, LONG_WINDOW)
+    drift = close / series[-1 - LOOKBACK] - 1.0
+    if short_avg <= long_avg or close <= long_avg or drift <= 0.0:
+        return None
+    return drift + short_avg / long_avg - 1.0
+
+
+def must_exit(state, symbol):
+    position = state.positions[symbol]
+    if position.cost > 0 and state.value(symbol, position.qty) <= position.cost * (1.0 - LOSS_LIMIT):
+        return True
+    series = history_by_symbol.get(symbol, [])
+    peak = best_close_held.get(symbol)
+    return bool(peak and series and series[-1] <= peak * (1.0 - TRAIL_LIMIT))
+
+
 def on_batch(state, batch):
-    for bar in batch.get("bars", []):
-        hist.setdefault(bar["symbol"], []).append(int(bar["c"]))
-    if state.warming_up: return []
-    orders = []
-    held = set(state.positions.keys())
-    for sym in sorted(held):
-        h = hist.get(sym, [])
-        if not h: continue
-        px = h[-1]; peak[sym] = max(peak.get(sym, px), px)
-        e = entry.get(sym, px)
-        if px < e * (1 - STOP) or px < peak[sym] * (1 - TRAIL):
-            orders.append({"side": "sell", "symbol": sym, "qty": state.positions[sym].qty, "max_slippage_bps": 300})
-            peak.pop(sym, None); entry.pop(sym, None)
-    if orders: return orders
-    scored = []
-    for sym, h in hist.items():
-        if sym in held or len(h) < SLOW + 2: continue
-        if ema(h[-FAST-5:], FAST) > ema(h[-SLOW-5:], SLOW) and h[-1] > h[-1-MOM]:
-            scored.append(((h[-1] / h[-1-MOM] - 1), sym))
-    scored.sort(reverse=True)
-    room = max(0, 3 - len(held))
-    for _, sym in scored[:room]:
-        spend = int(state.cash * ALLOC)
-        room_w = state.weight_room(sym)
-        spend = min(spend, room_w)
-        if spend > 0:
-            orders.append({"side": "buy", "symbol": sym, "notional_quote_units": spend, "max_slippage_bps": 300})
-            entry[sym] = hist[sym][-1]; peak[sym] = hist[sym][-1]
-    return orders
+    for bar in batch["bars"]:
+        history_by_symbol[bar["symbol"]].append(int(bar["c"]))
+    for symbol in list(best_close_held):
+        if symbol not in state.positions:
+            del best_close_held[symbol]
+    for symbol in state.positions:
+        series = history_by_symbol.get(symbol)
+        if series:
+            best_close_held[symbol] = max(best_close_held.get(symbol, 0), series[-1])
+
+    if state.warming_up:
+        return []
+
+    scored = {s: assess(s) for s in state.symbols}
+    ranked = [s for s, score in scored.items() if score is not None]
+    leader = max(ranked, key=lambda s: scored[s]) if ranked else None
+
+    exits = [
+        {
+            "side": "sell",
+            "symbol": symbol,
+            "qty": position.qty,
+            "max_slippage_bps": EXIT_BPS,
+        }
+        for symbol, position in sorted(state.positions.items())
+        if position.qty > 0
+        and must_exit(state, symbol)
+        or (
+            position.qty > 0
+            and symbol != leader
+            and len(history_by_symbol.get(symbol, [])) >= LONG_WINDOW
+        )
+    ]
+    if exits:
+        return exits[: state.hello["caps"]["max_orders_per_bar"]]
+    if leader is None:
+        return []
+
+    current = state.positions.get(leader)
+    current_value = state.value(leader, current.qty) if current else 0
+    budget = min(
+        int(state.equity * POSITION_SHARE) - current_value,
+        state.cash * 98 // 100,
+        state.weight_room(leader),
+    )
+    minimum = max(1, state.equity // 500)
+    if budget < minimum:
+        return []
+    impact = state.impact_bps(leader, budget)
+    if impact and impact > MAX_IMPACT_BPS:
+        budget = budget * MAX_IMPACT_BPS // impact
+        if budget < minimum:
+            return []
+    return [
+        {
+            "side": "buy",
+            "symbol": leader,
+            "notional_quote_units": budget,
+            "max_slippage_bps": ENTRY_BPS,
+        }
+    ]
+
+
 if __name__ == "__main__":
     makefun_bars.run(on_batch)
